@@ -1,0 +1,275 @@
+What follows is Claude's Step-By-Step documentation from Claude:
+
+12/15/2026 - agentic-sdlc v0 Documentation
+
+I'm creating the Java 17 Maven skeleton with the core graph, parallel executor, hash-chained audit log, approval gates, and replay LLM client, then compiling and running a demo to check it works.
+The compiler module is present even though javac isn't, so I can compile through the JDK's tool API with --release 17 to match your Java version.
+The skeleton is in agentic-sdlc.zip. Unzip it and open it as a Maven project in your IDE.
+I compiled it with source level 17 and ran the demo, and the run worked end to end. This sandbox had no Maven and no javac, so I compiled through the JDK's compiler API. I haven't verified the pom.xml itself, so run mvn compile on your machine first.
+What's in it
+	• Workflow graph: WorkflowGraph is a dependency graph that rejects missing dependencies and cycles. It can also list everything downstream of a node.
+	• Executor: WorkflowExecutor runs every ready node in parallel, waits for the whole group to finish, then moves on. It enforces entry and exit gates, bounded retries, and human approval, and it stops safely if a node fails for good.
+	• Artifacts and lineage: each output gets a SHA-256 hash and records which artifacts it was derived from.
+	• Audit log: AuditLog writes each event as a JSON line and chains each one to the hash of the previous line. verify() detects edits or deleted lines.
+	• Re-planning: invalidate(nodeId, reason) marks a node and everything downstream as stale, so the next run() redoes them.
+	• Approvals: ConsoleApproval prompts you in the terminal, and AutoApprove is for demos and tests.
+	• LLM client: LlmClient is an interface, and ReplayLlmClient returns scripted answers, so no API key is needed yet.
+	• Demo: Main runs a 9-node graph for the URL shortener. One node fails its exit gate on the first try and succeeds on retry. The design is then revised to show re-planning, and the audit chain is verified at the end.
+Known gaps
+	• The attempt and retry counters add up across repeated runs of the same executor, so they need to reset per run before the metrics work.
+	• Nodes run in groups, so a slow node holds up faster nodes in the same group. That's fine for now, but worth listing as a trade-off in your docs.
+	• There are no JUnit tests yet, because I couldn't download dependencies here.
+	• Rollback, fallback paths, and the policy engine (path and command allowlists, secret scan) are not built yet.
+Next step: I suggest adding the JUnit tests for the executor (retry, safe-stop, rejected approval, re-planning), then the policy engine and rollback. After that comes the real AnthropicClient and the first real agents (Requirements and Design).
+
+From <https://claude.ai/chat/5aacdd43-b21a-3ae0-9f97-790ec86b0c57?artifact=f6a056a5-1c48-43cc-9996-73b52a111f15> 
+
+12/15/2026 - agentic-sdlc v1 Documentation
+
+I'll fix the cumulative-counter gap first, since the tests should check per-run metrics, then write the tests.
+I've added 21 tests to agentic-sdlc.zip, and all of them pass. They passed on five repeated runs, so the parallel-execution test isn't flaky.
+This sandbox couldn't download JUnit, so I ran the tests with a small stand-in for JUnit's annotations and assertions. The test code uses only @Test and basic assertions. Run mvn test on your machine to confirm with real JUnit 5.
+What the tests cover
+	• Graph: it rejects cycles, missing dependencies and duplicate IDs, and finds everything downstream of a node.
+	• Execution: nodes run in dependency order, a fan-in node waits for all its inputs, and independent nodes really run in parallel. The parallel test makes two nodes wait for each other, so it only passes if both are in flight at once.
+	• Retries: a node retries until its exit gate passes, and each retry receives the previous failure reason. When retries run out, the node is escalated and its downstream nodes are skipped.
+	• Governance: 
+		○ A rejected approval stops the run and leaves no artifact.
+		○ An entry gate blocks a node without running it.
+		○ The kill switch stops further work.
+		○ A stopped run does not resume on its own.
+	• Re-planning: invalidating design re-runs only design and what depends on it, not unrelated branches. A changed upstream output also changes downstream lineage.
+	• Audit log: it detects an edited line and a deleted line.
+Changes to the engine
+	• Attempt and retry counters now reset on each run, so the metrics are per run.
+	• After a safe-stop, a human has to call clearSafeStop() before the workflow can resume. Resuming also needs invalidate() on the failed node, so that it and its skipped downstream nodes re-run.
+Next step: I suggest the policy engine (path and command allowlists, secret scan, no deleting tests) plus the sandboxed file and Maven tools. Rollback comes after that, and the real Anthropic client and first agents come last. 
+
+From <https://claude.ai/chat/5aacdd43-b21a-3ae0-9f97-790ec86b0c57?artifact=f6a056a5-1c48-43cc-9996-73b52a111f15> 
+
+12/15/2026 - agentic-sdlc v2 Documentation
+
+I'm building the policy engine, the sandboxed file workspace, and the allowlisted command runner, then testing them. Whatever the policy engine says, the workspace and runner will also enforce their own limits independently, so a policy bug can't be the only line of defense.
+I've added the policy engine, the sandboxed workspace, and the command runner to agentic-sdlc.zip. The suite is now 44 tests, all passing, and stable across three repeated runs. As before, I ran them with my JUnit stand-in, so confirm with mvn test on your machine.
+Policy engine
+Every file or command request an agent makes is judged against these rules. DENY beats NEEDS_APPROVAL beats ALLOW.
+Rule	Effect
+Path allowlist	Agents can only touch src/, docs/, pom.xml and README.md. Traversal, absolute paths, .git, audit/, and .env/.pem/.key files are denied.
+Secret scan	Writes containing AWS keys, Anthropic keys, private key headers, or password = "..." patterns are denied.
+Dependency change	Editing pom.xml needs human approval.
+Deletion control	Deleting anything under src/test/ is denied. Other deletions need approval.
+File size	Writes over 200,000 characters are denied.
+Command allowlist	Only mvn -q compile, mvn -q test, and mvn -q -o test run. They match exactly, so -DskipTests or && rm -rf / are denied.
+Tools
+	• SandboxedWorkspace: this is the only way agents touch files. Besides the policy check, it enforces path containment and refuses symlinks. A test shows that traversal is still blocked with an empty policy.
+	• CommandRunner: it runs no shell, has a hard timeout that kills the process, caps output, and strips the environment down to a short whitelist. ANTHROPIC_API_KEY never reaches the child process.
+	• Audit: every denial, approval, file write and command is written to the hash-chained audit log, attributed to the node that asked.
+Things to know
+	• Secret scan: it is pattern-based and will occasionally flag harmless test constants like token = "abcdefgh". I chose that over letting credentials through, and it belongs in your trade-offs doc.
+	• Test deletion: the rule blocks deleting test files, but an agent could still overwrite a test with an empty one. A later "test count must not shrink" check in the validation step would close that gap.
+	• Windows: the runner maps mvn to mvn.cmd there. I could only test on Linux, so tell me if it misbehaves.
+Next step: workspace snapshot and rollback. If a node's changes fail validation after retries, the workspace is restored to the last good state, and the rollback is logged. After that come the real AnthropicClient and the first agents.
+
+From <https://claude.ai/chat/5aacdd43-b21a-3ae0-9f97-790ec86b0c57?artifact=f6a056a5-1c48-43cc-9996-73b52a111f15> 
+
+12/16/2026 - agentic-sdlc v3 Documentation
+
+Rollback is built and tested in the updated agentic-sdlc.zip. The suite is now 52 tests, all passing, and stable across three repeated runs. As before, I ran them with my JUnit stand-in, so confirm with mvn test on your machine.
+How it works
+	• Per-node undo journal: SandboxedWorkspace records a file's prior state the first time a node touches it. Rolling back restores overwritten files, removes newly created ones, and cleans up directories left empty.
+	• Why not a whole-workspace snapshot: nodes run in parallel in one shared workspace, so a snapshot would also wipe out work from a healthy sibling. A test confirms a failing node is undone while its parallel sibling keeps its files.
+	• When rollback fires: 
+		○ A node runs out of retries.
+		○ A human rejects a node at an approval gate.
+		○ Re-planning marks a node stale. Furthest-downstream work is undone first, then the node itself.
+	• Safe-stop: if a rollback itself fails, the run stops safely and the failure is logged.
+	• Metrics and audit: WorkflowResult now reports rollbacks. Each rollback is logged, and the audit chain stays valid even with several nodes writing at once.
+Limits
+	• If two nodes write the same file, the later rollback restores that file to what it looked like before that node's own first change. That could discard the other node's edit.
+	• Rollback covers workspace files only. It cannot undo external effects such as a published release, which is a reason to keep release behind an approval gate.
+Still to build for the assignment
+	1. The real AnthropicClient and the first agents (Requirements and Design) with JSON outputs.
+	2. The Developer agent's tool loop, using the sandboxed workspace and the Maven test runner.
+	3. Fallback paths (for example, switching to a simpler strategy when retries fail).
+	4. A metrics collector that reports MTTR and a final report generator.
+	5. The three scenarios (greenfield, brownfield, ambiguous) and the architecture doc.
+Next step: I suggest the AnthropicClient plus the Requirements and Design agents, as that gets the first real model-driven output through the pipeline. They would use the plain Java HTTP client, so no extra dependencies, and the replay client keeps tests offline. 
+
+From <https://claude.ai/chat/5aacdd43-b21a-3ae0-9f97-790ec86b0c57?artifact=f6a056a5-1c48-43cc-9996-73b52a111f15> 
+
+12/16/2026 - agentic-sdlc v4 Documentation
+
+I'm adding the Anthropic client, the Requirements and Design agents, and the audit and budget wrapper around model calls. I can't download Jackson in this sandbox, so I'm writing a small JSON parser to keep the project dependency-free, and I'll test it. The Anthropic client takes an injectable HTTP layer, so the tests never touch the network.
+Now the demo entry point (offline replay by default, --live for a real model) and the tests.
+That's only my JUnit stand-in missing a 3-argument assertThrows, which real JUnit has. I'll add it to the stand-in.
+The 2-argument convenience method on the interface declares throws Exception, so the replay client's callers saw a checked exception. I'll give the replay client its own non-throwing override.
+All 85 tests pass. Now the offline demo, the missing-key error message, and a stability check.
+The Anthropic client and the Requirements and Design agents are in the updated agentic-sdlc.zip. The suite is now 85 tests, all passing, and stable across three repeated runs. As before, I ran them with my JUnit stand-in, so confirm with mvn test on your machine. Nothing has talked to the real API yet, since I have no key here.
+What was added
+	• Requirements agent: it turns free text into a JSON spec with goals, acceptance criteria, assumptions, open questions, and an ambiguity level of LOW, MEDIUM or HIGH.
+	• Spec validation: a spec with no acceptance criteria is rejected. A HIGH-ambiguity spec must list open questions and assumptions, so the agent can't silently guess. Rejection reasons go back to the model in the retry prompt.
+	• Human gate: a person approves the spec before design starts. If they reject it, no design call is made.
+	• Design agent: it produces components, endpoints, data model, risks, trade-offs, a test strategy, and (for brownfield) impacted modules. It validates its own output (valid HTTP methods, at least one risk and trade-off) and refuses to start from an unusable spec.
+	• Prompt injection: requirement text is fenced as data, and it can't close its own fence.
+	• AnthropicClient: 
+		○ It uses plain Java HTTP and reads the key from ANTHROPIC_API_KEY.
+		○ It retries rate limits and server errors with backoff, up to 3 attempts.
+		○ It never puts the key in logs or error messages.
+		○ It treats a truncated response as an error, because truncated JSON is invalid.
+		○ ANTHROPIC_BASE_URL lets you point it at a company gateway.
+		○ The default model is claude-sonnet-5-5, and ANTHROPIC_MODEL overrides it.
+	• GovernedLlmClient: it enforces a hard call budget per run and logs every call to the audit trail by hash and length only, so prompts aren't copied into the log.
+	• Demo: Main --auto runs the whole graph offline. The Requirements and Design nodes now use the real agents with scripted output, including the re-planning run. Main --live runs the two planning stages against a real model once you have a key. Without a key it prints a clear message.
+Limits
+	• JSON parser: I wrote my own small JSON parser because I couldn't download a library here. It's tested, but you may want to swap in Jackson later.
+	• Audit log: each run overwrites audit/run.jsonl. A real system would append or rotate.
+	• Model name: I haven't confirmed that claude-sonnet-5-5 is available to your key. If the first live run returns a model error, set ANTHROPIC_MODEL.
+	• Remaining stages: only Requirements and Design are real agents. The implementation, test, docs, security and release nodes are still placeholders.
+Next step: I suggest the Developer agent. It gets a tool-use loop (write file, read file, run mvn test) that goes through the sandbox and policy engine, plus the Tester node that runs the real tests, so the pipeline generates and validates actual Java code.
+
+From <https://claude.ai/chat/5aacdd43-b21a-3ae0-9f97-790ec86b0c57?artifact=f6a056a5-1c48-43cc-9996-73b52a111f15> 
+
+12/16/2026 - agentic-sdlc v5 Documentation
+
+Developer agent time. The design has three pieces: a tool-use loop, tools that go through the sandbox and policy engine, and a final build that the pipeline runs itself, so the agent's own claim of success is never trusted. First I'll check what the sandbox can verify.
+First the tool-use layer for model calls: turns, tool calls, the Anthropic implementation, and the replay and governance wrappers.
+The refactor didn't break the 85 existing tests. Now the build tools, project scaffold, Developer agent, and the full workflow graph.
+Now the demo script data (including real, runnable Java for the generated project) and the updated entry point.
+Another gap in my JUnit stand-in (the 3-argument assertEquals that real JUnit has). I'll add it and rerun.
+All 107 tests pass. A stability check, then the README update and packaging.
+The Developer agent and the full pipeline are in the updated agentic-sdlc.zip. The suite is now 107 tests, all passing, and stable across three repeated runs. As before, I ran them with my JUnit stand-in, so confirm with mvn test on your machine.
+The pipeline
+requirements → design → dev_service ┐
+                                                    dev_http         | ─ (parallel) → verify (real build)
+                                                      dev_tests    ┘
+
+A person approves the requirements and the design.
+How the Developer agent works
+	• It runs in a loop: the model calls a tool, sees the result, and decides what to do next. The tools are list_files, read_file, write_file, and (for the verify node only) run_build.
+	• Every tool goes through the sandbox and policy engine. If the model tries a path escape or a file with a credential, it gets a "DENIED" result and carries on. The attempt is logged.
+	• Each node has a step budget, and exhausting it fails the node and rolls back its files.
+	• The verify node's result is not taken from the model. After the model says it's done, the pipeline runs the build itself and records the real result. The exit gate checks that result. A model can announce "all tests pass" and still fail the gate.
+	• On a failed build, the build output goes back to the model as retry feedback. The files from the earlier attempt stay in place, so the model can fix them.
+	• The pipeline writes pom.xml itself, with JUnit as the only dependency. Agents can't change it without human approval.
+What I verified
+	• Offline demo (Main --auto): 
+		○ It runs the whole graph. The verifier fixes a validation bug after a simulated build failure.
+		○ A design change then rolls back all four code nodes and regenerates them.
+		○ The audit chain stays valid.
+	• The generated Java is real. I compiled it with the tests it generated. The final version passes all 8 tests, and the first (buggy) version fails 2, which matches the simulated build message.
+	• Not tested: the live Maven path, and the real model. I have no mvn or API key here.
+What to expect on your first live run
+Real models make mistakes the scripts don't, such as mismatched class names between the parallel developers. That is what the verify node is for, and it may take several retries. Set ANTHROPIC_API_KEY, make sure mvn is on your PATH, and run Main --live. If it struggles, the audit log shows each tool call and denial, so you can see why.
+Still to build
+	1. Real Docs, Security and Release agents (they're placeholders in the demo).
+	2. Fallback paths, and the metrics collector with MTTR.
+	3. The final report generator.
+	4. The three scenarios (greenfield, brownfield, ambiguous). Brownfield needs a read-only code-analysis tool so the agents can identify impacted modules.
+	5. The architecture doc, limitations, and trade-offs.
+Next step: I suggest the brownfield scenario next, since it adds the one capability the assignment names that's missing, codebase reasoning, and it forces the design agent to use real impacted-module analysis. After that come the metrics and final report. 
+
+From <https://claude.ai/chat/5aacdd43-b21a-3ae0-9f97-790ec86b0c57?artifact=f6a056a5-1c48-43cc-9996-73b52a111f15> 
+
+12/17/2026 - agentic-sdlc v6 Documentation
+
+Now I'm wiring the guard into the Developer agent, making the Design agent brownfield-aware (its impacted modules must be real), and adding the brownfield graph.
+All 138 tests pass. I'll tidy a leftover line in one test, run the stability check, update the README, and package.
+The brownfield scenario is in the updated agentic-sdlc.zip. The suite is now 138 tests, all passing, and stable across three repeated runs. As before, I ran them with my JUnit stand-in, so confirm with mvn test on your machine.
+Running it
+Main --scenario brownfield --auto
+Main --live --scenario brownfield --from <your Maven project> --requirement "..."
+The live form copies your project into a fresh workspace, so the original is untouched.
+What brownfield adds
+	• Codebase analysis: an analyze node reads the existing project without a model. It maps each module's public API, HTTP routes, who depends on whom, which tests cover it, and the test names. It runs in parallel with the requirements, and the design waits for both.
+	• Design against real modules: the architect receives that analysis. Its impactedModules must be real module names, and a design naming a module that doesn't exist is rejected with the list of real ones. A design that names none is also rejected.
+	• Change guard: the pipeline checks the change itself, outside the model. It rejects the change if an existing test is removed or renamed, an existing production file is deleted, or an existing production file is edited without being listed as impacted in the approved design.
+	• Review summary: the verify step reports exactly which files were added, modified and deleted.
+The demo scenario
+It adds link expiry and a per-IP rate limit to the shortener the greenfield run produced.
+	1. The scripted developer introduces a real regression: the single-argument create(String) overload loses URL validation.
+	2. The verifier "fixes" the failing build by deleting the failing test.
+	3. The guard rejects that, naming the removed test (UrlServiceTest#rejectsInvalidUrls), and the retry restores the test and fixes the bug.
+	4. A control test runs the same script without the guard. The deleted-test shortcut ships and the bug stays.
+I checked the generated code by compiling and running it. The original project passes 8 tests. The buggy version fails exactly the 1 test the simulated build reports. The version with the test deleted passes. The fixed version passes all 16.
+Limits
+	• Analyzer: the analyzer uses regular expressions, not a real Java parser. It misses reflection, and a class name inside a string can look like a dependency. It's good enough to ground the architect in real names, and the limitation belongs in your trade-offs doc.
+	• Guard: the guard checks test names, not quality. A test can keep its name and be hollowed out, so a human reviewer still matters for that.
+Still to build
+	1. The ambiguous scenario, where the requirements agent should stop at an approval gate with open questions rather than guess.
+	2. The metrics collector (success rate, retries, rollbacks, MTTR, latency) and the final report generator.
+	3. Real Docs, Security and Release agents, plus fallback paths.
+	4. The architecture doc, scenario write-ups, and the limitations and trade-offs section.
+Next step: I suggest the ambiguous scenario. It's small, and the requirements agent already produces open questions. What's missing is that a high-ambiguity spec must stop for human clarification instead of flowing on, and that human answers get folded back into the spec before design begins
+
+From <https://claude.ai/chat/5aacdd43-b21a-3ae0-9f97-790ec86b0c57?artifact=f6a056a5-1c48-43cc-9996-73b52a111f15> 
+
+12/17/2026 - agentic-sdlc v7 Documentation
+
+All three scenarios run end to end. I'll update the README and package.
+The ambiguous scenario is built, so all three scenarios from your assignment now run end to end. The suite is now 161 tests, all passing, and stable across repeated runs. As before, I ran them with my JUnit stand-in, so confirm with mvn test on your machine.
+Running it
+Main --scenario ambiguous --auto      # offline demo
+Main --scenario ambiguous             # you answer the questions on the console
+How the ambiguous scenario behaves
+The requirement is "make the shortener more reliable and faster."
+	1. The analyst asks. It rates the spec HIGH ambiguity and lists four questions: which reliability problem, what latency target, whether external infrastructure is allowed, and whether short outages are acceptable.
+	2. Unattended, the pipeline stops. A new clarify step between requirements and design needs a human answer to every question. With none, it fails once, without retries, and escalates to a human. In the test, only the requirements analyst is ever consulted, and no design or code is produced.
+	3. Resuming is deliberate. Supplying answers is not enough. An operator also has to clear the safe-stop. After that, only the clarify step and everything after it re-run, not requirements or analysis.
+	4. Answers are recorded by code, not by the model. The model folds the answers into a refined spec, but the pipeline attaches the human's exact words, so the audit trail shows what was actually decided. A human approves the refined spec.
+	5. The result is real. The stakeholder's "data loss on restart, no external services" leads to file-based persistence: a new SnapshotStore, three modified modules, and the change guard passes. I compiled and ran the generated project. The original 8 tests plus 5 new ones all pass.
+A clear spec passes through clarify untouched, with no model call and no human prompt, so the other two scenarios behave as before.
+What changed in the engine
+	• Non-retryable failures: a failure marked as one where retrying can't help now escalates immediately. A spent model-call budget uses this too.
+	• Conditional approval: a node can require approval only when its output actually changed something.
+	• Bug fixed: writing the resume test exposed a real flaw. A run() call made while the pipeline was stopped relabelled waiting nodes as skipped, so a later resume found nothing to do. A refused run now leaves state untouched and is logged.
+	• Tests: three existing tests needed updated numbers because clarify adds one pass-through step to every graph. I also replaced a few meaningless assertions I'd written with real ones.
+Limits
+	• Console interaction: the console clarifier is untested here, since no one can type at it in this environment. The answers-per-question logic is covered through the scripted clarifier.
+	• Model-written spec: the model's refined spec is checked for shape and for unresolved questions, not for whether it faithfully reflects the answers. The human approval gate is that check.
+Still to build
+	1. Metrics collector: success rate, retry and rollback frequency, MTTR, and end-to-end latency, read from the audit log.
+	2. Final report generator: the "Final Engineering Summary" the assignment requires (plan, artifacts, risks, assumptions, limitations).
+	3. Real Docs, Security and Release agents, plus fallback paths.
+	4. Documents: the architecture overview, scenario write-ups, setup instructions, testing approach, and trade-offs.
+Next step: I suggest the metrics collector and the report generator together. The report is the "reviewable engineering outcome" itself, and the metrics are an explicit requirement in section 4.4. Both come from data the audit log already records.
+
+From <https://claude.ai/chat/5aacdd43-b21a-3ae0-9f97-790ec86b0c57?artifact=f6a056a5-1c48-43cc-9996-73b52a111f15> 
+
+12/17/2026 - agentic-sdlc v8 Documentation
+
+Metrics and the report both come from data the system already records, so I'll build them as consumers of the audit log and the run's artifacts. The report must say plainly when the model and build were simulated. First the metrics collector.
+Now the report generator, which assembles the Final Engineering Summary from the run's artifacts, the audit log, and the metrics.
+Now I'll wire it into Main so each run writes its report, metrics and a copy of the audit log into reports/.
+The report generates. Next I'll read the middle and end of it as a reviewer would, since the governance timeline and metrics are the parts that matter most.
+Another gap in my JUnit stand-in (the delta form of assertEquals, which real JUnit has). I'll add it and rerun.
+The metrics collector and the report generator are in the updated agentic-sdlc.zip. The suite is now 183 tests, all passing, and stable across three repeated runs. As before, I ran them with my JUnit stand-in, so confirm with mvn test on your machine.
+What each run now produces
+Every run writes a reports/<scenario>-<timestamp>/ folder with REPORT.md (the Final Engineering Summary), metrics.json, and a copy of the audit log. I generated one for each of the three scenarios and put them in docs/sample-reports/, so you have deliverables to show right now.
+The metrics
+They're computed purely from the audit log, so anyone holding the log can re-derive them.
+	• Success and latency: run success rate and end-to-end latency (mean and max per run).
+	• Retries and rollbacks: retry rate, first-try success rate, and rollbacks, including how many files each restored.
+	• MTTR: measured per node, from its first failure to its next success, and split in two. 
+		○ Automatic recovery covers a node that retried and fixed itself.
+		○ Human-assisted recovery covers a node that needed an escalation or rejection first, so it includes the human's response time.
+	• Governance and activity: approvals, escalations, policy denials, change-guard violations, and model and tool activity.
+The report (all 14 sections generated from the run's real data)
+It follows your assignment's required summary: plan and rationale (with a dependency graph), requirement understanding, design, change set, validation, risks and trade-offs, governance timeline, reliability metrics, decision lineage, assumptions, limitations, and a sign-off checklist. Stages the run never reached say so explicitly, and a stopped run never claims work it didn't do.
+Honesty built in
+	• Simulated runs carry a banner saying the model and build were simulated and that the report is not evidence Maven passed. Live runs don't carry it.
+	• Stages that are still placeholders are labelled as such.
+	• The report re-verifies the audit hash chain and flags a tampered log. A test edits the log and checks that the report says so.
+What the sample reports show
+	• Greenfield: 100% success, and the design change caused 4 rollbacks.
+	• Brownfield: 1 retry, 1 change-guard violation (the deleted test), and an automatic recovery.
+	• Ambiguous: 50% run success rate, which is honest, because the first run stopped and a human was needed. It shows one human-assisted recovery.
+Limits
+	• Latencies: the offline latencies are tens of milliseconds because nothing real runs. Meaningful latency and MTTR numbers need a live run.
+	• First-try rate: it counts a node as a clean first try only if it never failed. That is strict, and the definitions are in the code so they can be defended.
+Still to build
+	1. Real Docs, Security and Release agents. They're placeholders, and the report labels them as such.
+	2. A fallback path. The assignment names fallback alongside retry and rollback, and it's the one control not built yet.
+	3. The written deliverables: architecture overview, scenario write-ups, setup instructions, and the testing approach with trade-offs. The generated reports cover a lot of this, but the assignment asks for these documents explicitly.
+Next step: I suggest the written documentation next, as a Claude Doc or a docs/ folder in the project. It covers architecture, control flow, key decisions with their rationale, setup, testing approach, and trade-offs. Much of the evidence it needs is already in the code, tests, and sample reports. The fallback path and real Docs, Security and Release agents can come after.
+
+From <https://claude.ai/chat/5aacdd43-b21a-3ae0-9f97-790ec86b0c57?artifact=f6a056a5-1c48-43cc-9996-73b52a111f15> 
